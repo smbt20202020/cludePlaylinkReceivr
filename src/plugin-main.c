@@ -215,6 +215,50 @@ static obs_properties_t *plr_properties(void *data)
 	return p;
 }
 
+/* Composite sources must tell OBS which children are active and mix their audio. */
+static void plr_enum_active(void *data, obs_source_enum_proc_t cb, void *param)
+{
+	struct plr *s = data;
+	pthread_mutex_lock(&s->lock);
+	obs_source_t *m = s->media;
+	if (m)
+		cb(s->self, m, param);
+	pthread_mutex_unlock(&s->lock);
+}
+
+static bool plr_audio_render(void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
+			     uint32_t mixers, size_t channels, size_t sample_rate)
+{
+	UNUSED_PARAMETER(sample_rate);
+	struct plr *s = data;
+	bool ok = false;
+
+	pthread_mutex_lock(&s->lock);
+	obs_source_t *m = s->media;
+	if (m && !obs_source_audio_pending(m)) {
+		uint64_t ts = obs_source_get_audio_timestamp(m);
+		if (ts) {
+			struct obs_source_audio_mix child;
+			memset(&child, 0, sizeof(child));
+			obs_source_get_audio_mix(m, &child);
+			for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+				if (!(mixers & ((uint32_t)1 << mix)))
+					continue;
+				for (size_t ch = 0; ch < channels; ch++) {
+					if (!audio_output->output[mix].data[ch] || !child.output[mix].data[ch])
+						continue;
+					memcpy(audio_output->output[mix].data[ch], child.output[mix].data[ch],
+					       AUDIO_OUTPUT_FRAMES * sizeof(float));
+				}
+			}
+			*ts_out = ts;
+			ok = true;
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+	return ok;
+}
+
 static struct obs_source_info plr_info = {
 	.id = "playlinkreceivr_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
@@ -226,6 +270,8 @@ static struct obs_source_info plr_info = {
 	.get_width = plr_w,
 	.get_height = plr_h,
 	.video_render = plr_render,
+	.audio_render = plr_audio_render,
+	.enum_active_sources = plr_enum_active,
 	.get_properties = plr_properties,
 };
 
