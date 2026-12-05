@@ -35,8 +35,10 @@ static const char *plr_get_name(void *unused)
 static obs_source_t *plr_make_media(struct plr *s)
 {
 	char url[2048];
-	if (!plr_load_url(url, sizeof(url)))
+	if (!plr_load_url(url, sizeof(url))) {
+		obs_log(LOG_WARNING, "config could not be loaded/decrypted");
 		return NULL;
+	}
 
 	obs_data_t *d = obs_data_create();
 	obs_data_set_bool(d, "is_local_file", false);
@@ -52,8 +54,11 @@ static obs_source_t *plr_make_media(struct plr *s)
 	obs_source_t *m = obs_source_create_private("ffmpeg_source", "plr_inner", d);
 	obs_data_release(d);
 	memset(url, 0, sizeof(url));
-	if (!m)
+	if (!m) {
+		obs_log(LOG_WARNING, "receiver could not be created");
 		return NULL;
+	}
+	obs_log(LOG_INFO, "receiver created");
 
 	obs_source_add_active_child(s->self, m);
 	/* keep receiving even when the source is not currently visible */
@@ -89,6 +94,8 @@ static void *plr_watchdog(void *param)
 	struct plr *s = param;
 	int64_t last_time = -1;
 	double stall = 0, opening = 0, down = 0;
+	int last_state = -1;
+	const char *reason = "";
 
 	while (os_event_timedwait(s->stop, TICK_MS) == ETIMEDOUT) {
 		bool bad = false;
@@ -97,12 +104,20 @@ static void *plr_watchdog(void *param)
 		if (os_atomic_load_bool(&s->force)) {
 			os_atomic_set_bool(&s->force, false);
 			bad = true;
+			reason = "manual";
 		} else if (!m) {
 			down += DT;
-			if (down >= RETRY_DELAY)
+			if (down >= RETRY_DELAY) {
 				bad = true;
+				reason = "no receiver";
+			}
 		} else {
-			switch (obs_source_media_get_state(m)) {
+			int st_now = (int)obs_source_media_get_state(m);
+			if (st_now != last_state) {
+				obs_log(LOG_INFO, "state changed: %d (0=none 1=playing 2=opening 3=buffering 4=paused 5=stopped 6=ended 7=error)", st_now);
+				last_state = st_now;
+			}
+			switch ((enum obs_media_state)st_now) {
 			case OBS_MEDIA_STATE_PLAYING:
 			case OBS_MEDIA_STATE_BUFFERING: {
 				int64_t t = obs_source_media_get_time(m);
@@ -113,25 +128,33 @@ static void *plr_watchdog(void *param)
 					stall = 0;
 				} else {
 					stall += DT;
-					if (stall >= STALL_TIMEOUT)
+					if (stall >= STALL_TIMEOUT) {
 						bad = true; /* link alive but no data */
+						reason = "no data";
+					}
 				}
 				break;
 			}
 			case OBS_MEDIA_STATE_OPENING:
 				opening += DT;
-				if (opening >= OPEN_TIMEOUT)
+				if (opening >= OPEN_TIMEOUT) {
 					bad = true;
+					reason = "open timeout";
+				}
 				break;
 			default: /* none / stopped / ended / error / paused */
 				down += DT;
-				if (down >= RETRY_DELAY)
+				if (down >= RETRY_DELAY) {
 					bad = true;
+					reason = "disconnected";
+				}
 				break;
 			}
 		}
 
 		if (bad) {
+			obs_log(LOG_INFO, "reconnecting (%s)", reason);
+			last_state = -1;
 			plr_replace(s);
 			last_time = -1;
 			stall = opening = down = 0;
