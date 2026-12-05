@@ -70,7 +70,7 @@ jobs:
       - name: Build plugin (obs-plugintemplate action)
         uses: ./.github/actions/build-plugin
         with:
-          target: windows-x64
+          target: x64
           config: RelWithDebInfo
 
       - name: Stage files
