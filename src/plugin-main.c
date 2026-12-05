@@ -3,10 +3,56 @@
 #include <util/threading.h>
 #include <string.h>
 #include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <util/base.h>
 #include "config_impl.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
+
+/* ---- keep the server address out of OBS logs (FFmpeg prints it) ---- */
+static log_handler_t g_old_handler;
+static void *g_old_param;
+static char g_host[160];
+
+static void plr_call_old(int level, const char *fmt, ...)
+{
+	va_list a;
+	va_start(a, fmt);
+	g_old_handler(level, fmt, a, g_old_param);
+	va_end(a);
+}
+
+static void plr_replace_all(char *buf, size_t cap, const char *needle, size_t nlen, const char *rep, size_t rlen,
+			    bool until_space)
+{
+	char *p = strstr(buf, needle);
+	while (p) {
+		char *e = p + nlen;
+		if (until_space)
+			while (*e && *e != ' ' && *e != '\'' && *e != '"' && *e != '\n' && *e != '\r' && *e != '\t')
+				e++;
+		size_t rest = strlen(e);
+		if ((size_t)(p - buf) + rlen + rest + 1 >= cap)
+			break;
+		memmove(p + rlen, e, rest + 1);
+		memcpy(p, rep, rlen);
+		p = strstr(p + rlen, needle);
+	}
+}
+
+static void plr_log_handler(int level, const char *fmt, va_list args, void *param)
+{
+	UNUSED_PARAMETER(param);
+	char buf[4096];
+	vsnprintf(buf, sizeof(buf), fmt, args);
+	plr_replace_all(buf, sizeof(buf), "srt://", 6, "[hidden]", 8, true);
+	if (g_host[0])
+		plr_replace_all(buf, sizeof(buf), g_host, strlen(g_host), "[hidden]", 8, false);
+	if (g_old_handler)
+		plr_call_old(level, "%s", buf);
+}
 
 /* ---- tuning (seconds) ---- */
 #define TICK_MS 500
@@ -38,6 +84,18 @@ static obs_source_t *plr_make_media(struct plr *s)
 	if (!plr_load_url(url, sizeof(url))) {
 		obs_log(LOG_WARNING, "config could not be loaded/decrypted");
 		return NULL;
+	}
+
+	{
+		const char *h = strstr(url, "srt://");
+		if (h) {
+			h += 6;
+			size_t n = strcspn(h, ":/?");
+			if (n > 0 && n < sizeof(g_host)) {
+				memcpy(g_host, h, n);
+				g_host[n] = 0;
+			}
+		}
 	}
 
 	obs_data_t *d = obs_data_create();
@@ -300,6 +358,14 @@ static struct obs_source_info plr_info = {
 
 bool obs_module_load(void)
 {
+#ifdef _WIN32
+	/* stay loaded: the log hook below must never point to unmapped code */
+	HMODULE self = NULL;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+			   (LPCWSTR)&obs_module_load, &self);
+#endif
+	base_get_log_handler(&g_old_handler, &g_old_param);
+	base_set_log_handler(plr_log_handler, NULL);
 	obs_register_source(&plr_info);
 	obs_log(LOG_INFO, "PlaylinkReceivr loaded (version %s)", PLUGIN_VERSION);
 	return true;
