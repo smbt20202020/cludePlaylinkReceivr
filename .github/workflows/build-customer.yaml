@@ -1,0 +1,84 @@
+name: Build customer installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      customer:
+        description: "Customer name (letters/digits/-/_ only)"
+        required: true
+      srt_host:
+        description: "Server host / IP"
+        required: true
+      srt_port:
+        description: "Server port"
+        required: true
+        default: "9000"
+      streamid:
+        description: "Stream ID (optional)"
+        required: false
+      passphrase:
+        description: "Passphrase (optional, 10-79 chars)"
+        required: false
+      latency_ms:
+        description: "Latency in ms (use 500-1000 over the internet)"
+        required: true
+        default: "600"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      CUSTOMER: ${{ inputs.customer }}
+      SRT_HOST: ${{ inputs.srt_host }}
+      SRT_PORT: ${{ inputs.srt_port }}
+      SRT_STREAMID: ${{ inputs.streamid }}
+      SRT_PASSPHRASE: ${{ inputs.passphrase }}
+      SRT_LATENCY_MS: ${{ inputs.latency_ms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate + mask
+        shell: bash
+        run: |
+          [[ "$CUSTOMER" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad customer name"; exit 1; }
+          for v in "$SRT_HOST" "$SRT_STREAMID" "$SRT_PASSPHRASE"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate encrypted config + unique key
+        shell: bash
+        run: |
+          pip install cryptography
+          python scripts/make_config.py
+
+      - name: Build plugin (obs-plugintemplate action)
+        uses: ./.github/actions/build-plugin
+        with:
+          target: windows-x64
+          config: RelWithDebInfo
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          cmake --install build_x64 --config RelWithDebInfo --prefix "$PWD/stage"
+          New-Item -ItemType Directory -Force "stage/data/obs-plugins/playlinkreceivr" | Out-Null
+          Copy-Item build_config/config.dat "stage/data/obs-plugins/playlinkreceivr/config.dat"
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DCustomer=$env:CUSTOMER" installer/installer.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlaylinkReceivr-Setup-${{ inputs.customer }}
+          path: dist/PlaylinkReceivr-Setup-*.exe
+          retention-days: 7
