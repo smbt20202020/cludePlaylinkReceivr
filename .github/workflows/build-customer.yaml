@@ -20,9 +20,9 @@ on:
         description: "Passphrase (optional, 10-79 chars)"
         required: false
       latency_ms:
-        description: "Latency in ms (use 500-1000 over the internet)"
-        required: true
-        default: "600"
+        description: "Latency in ms (leave EMPTY first; add later e.g. 600 once it works)"
+        required: false
+        default: ""
 
 jobs:
   build:
