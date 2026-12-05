@@ -1,0 +1,241 @@
+#include <obs-module.h>
+#include <plugin-support.h>
+#include <util/threading.h>
+#include <string.h>
+#include <errno.h>
+#include "config.h"
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
+
+/* ---- tuning (seconds) ---- */
+#define TICK_MS 500
+#define DT (TICK_MS / 1000.0)
+#define RETRY_DELAY 2.0   /* wait before reconnecting after a failure/end   */
+#define STALL_TIMEOUT 6.0 /* connected but no new frames (sender stopped)   */
+#define OPEN_TIMEOUT 12.0 /* connection attempt hanging                     */
+
+struct plr {
+	obs_source_t *self;
+	obs_source_t *media; /* private inner source, replaced on every reconnect */
+	pthread_mutex_t lock;
+	pthread_t thread;
+	os_event_t *stop;
+	volatile bool force;
+	bool thread_started;
+};
+
+static const char *plr_get_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return obs_module_text("PlaylinkReceivr");
+}
+
+/* Builds a fresh inner receiver. The URL is decrypted only for this call. */
+static obs_source_t *plr_make_media(struct plr *s)
+{
+	char url[2048];
+	if (!plr_load_url(url, sizeof(url)))
+		return NULL;
+
+	obs_data_t *d = obs_data_create();
+	obs_data_set_bool(d, "is_local_file", false);
+	obs_data_set_string(d, "input", url);
+	obs_data_set_string(d, "input_format", "");
+	obs_data_set_int(d, "buffering_mb", 2);
+	obs_data_set_bool(d, "hw_decode", true);
+	obs_data_set_bool(d, "close_when_inactive", false);
+	obs_data_set_bool(d, "restart_on_activate", false);
+	obs_data_set_bool(d, "clear_on_media_end", true);
+	obs_data_set_bool(d, "looping", false);
+
+	obs_source_t *m = obs_source_create_private("ffmpeg_source", "plr_inner", d);
+	obs_data_release(d);
+	memset(url, 0, sizeof(url));
+	if (!m)
+		return NULL;
+
+	obs_source_add_active_child(s->self, m);
+	/* keep receiving even when the source is not currently visible */
+	obs_source_inc_showing(m);
+	obs_source_inc_active(m);
+	return m;
+}
+
+static void plr_drop_media(struct plr *s, obs_source_t *m)
+{
+	if (!m)
+		return;
+	obs_source_dec_active(m);
+	obs_source_dec_showing(m);
+	obs_source_remove_active_child(s->self, m);
+	obs_source_release(m);
+}
+
+/* Create the new receiver first, swap under lock, free the old one outside it. */
+static void plr_replace(struct plr *s)
+{
+	obs_source_t *n = plr_make_media(s);
+	pthread_mutex_lock(&s->lock);
+	obs_source_t *old = s->media;
+	s->media = n;
+	pthread_mutex_unlock(&s->lock);
+	plr_drop_media(s, old);
+}
+
+/* Watchdog: guarantees automatic (re)connection with no user action. */
+static void *plr_watchdog(void *param)
+{
+	struct plr *s = param;
+	int64_t last_time = -1;
+	double stall = 0, opening = 0, down = 0;
+
+	while (os_event_timedwait(s->stop, TICK_MS) == ETIMEDOUT) {
+		bool bad = false;
+		obs_source_t *m = s->media; /* only this thread modifies it */
+
+		if (os_atomic_load_bool(&s->force)) {
+			os_atomic_set_bool(&s->force, false);
+			bad = true;
+		} else if (!m) {
+			down += DT;
+			if (down >= RETRY_DELAY)
+				bad = true;
+		} else {
+			switch (obs_source_media_get_state(m)) {
+			case OBS_MEDIA_STATE_PLAYING:
+			case OBS_MEDIA_STATE_BUFFERING: {
+				int64_t t = obs_source_media_get_time(m);
+				opening = 0;
+				down = 0;
+				if (t != last_time) {
+					last_time = t;
+					stall = 0;
+				} else {
+					stall += DT;
+					if (stall >= STALL_TIMEOUT)
+						bad = true; /* link alive but no data */
+				}
+				break;
+			}
+			case OBS_MEDIA_STATE_OPENING:
+				opening += DT;
+				if (opening >= OPEN_TIMEOUT)
+					bad = true;
+				break;
+			default: /* none / stopped / ended / error / paused */
+				down += DT;
+				if (down >= RETRY_DELAY)
+					bad = true;
+				break;
+			}
+		}
+
+		if (bad) {
+			plr_replace(s);
+			last_time = -1;
+			stall = opening = down = 0;
+		}
+	}
+	return NULL;
+}
+
+static void *plr_create(obs_data_t *settings, obs_source_t *source)
+{
+	UNUSED_PARAMETER(settings);
+	struct plr *s = bzalloc(sizeof(*s));
+	s->self = source;
+	pthread_mutex_init(&s->lock, NULL);
+	os_event_init(&s->stop, OS_EVENT_TYPE_MANUAL);
+
+	s->media = plr_make_media(s);
+	if (pthread_create(&s->thread, NULL, plr_watchdog, s) == 0)
+		s->thread_started = true;
+	return s;
+}
+
+static void plr_destroy(void *data)
+{
+	struct plr *s = data;
+	if (s->thread_started) {
+		os_event_signal(s->stop);
+		pthread_join(s->thread, NULL);
+	}
+	plr_drop_media(s, s->media);
+	os_event_destroy(s->stop);
+	pthread_mutex_destroy(&s->lock);
+	bfree(s);
+}
+
+static uint32_t plr_w(void *data)
+{
+	struct plr *s = data;
+	uint32_t v = 0;
+	pthread_mutex_lock(&s->lock);
+	if (s->media)
+		v = obs_source_get_width(s->media);
+	pthread_mutex_unlock(&s->lock);
+	return v;
+}
+
+static uint32_t plr_h(void *data)
+{
+	struct plr *s = data;
+	uint32_t v = 0;
+	pthread_mutex_lock(&s->lock);
+	if (s->media)
+		v = obs_source_get_height(s->media);
+	pthread_mutex_unlock(&s->lock);
+	return v;
+}
+
+static void plr_render(void *data, gs_effect_t *effect)
+{
+	UNUSED_PARAMETER(effect);
+	struct plr *s = data;
+	pthread_mutex_lock(&s->lock);
+	if (s->media)
+		obs_source_video_render(s->media);
+	pthread_mutex_unlock(&s->lock);
+}
+
+static bool plr_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(prop);
+	struct plr *s = data;
+	os_atomic_set_bool(&s->force, true);
+	return false;
+}
+
+static obs_properties_t *plr_properties(void *data)
+{
+	obs_properties_t *p = obs_properties_create();
+	obs_properties_add_button2(p, "reconnect", obs_module_text("Reconnect"), plr_reconnect_clicked, data);
+	return p;
+}
+
+static struct obs_source_info plr_info = {
+	.id = "playlinkreceivr_source",
+	.type = OBS_SOURCE_TYPE_INPUT,
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_COMPOSITE | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.icon_type = OBS_ICON_TYPE_MEDIA,
+	.get_name = plr_get_name,
+	.create = plr_create,
+	.destroy = plr_destroy,
+	.get_width = plr_w,
+	.get_height = plr_h,
+	.video_render = plr_render,
+	.get_properties = plr_properties,
+};
+
+bool obs_module_load(void)
+{
+	obs_register_source(&plr_info);
+	obs_log(LOG_INFO, "PlaylinkReceivr loaded (version %s)", PLUGIN_VERSION);
+	return true;
+}
+
+void obs_module_unload(void)
+{
+}
