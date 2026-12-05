@@ -76,8 +76,13 @@ jobs:
       - name: Stage files
         shell: pwsh
         run: |
-          cmake --install build_x64 --config RelWithDebInfo --prefix "$PWD/stage"
+          $dll = Get-ChildItem -Recurse build_x64 -Filter playlinkreceivr.dll |
+                 Where-Object { $_.FullName -match 'RelWithDebInfo' } | Select-Object -First 1
+          if (-not $dll) { throw "playlinkreceivr.dll not found in build_x64" }
+          New-Item -ItemType Directory -Force "stage/obs-plugins/64bit" | Out-Null
+          Copy-Item $dll.FullName "stage/obs-plugins/64bit/playlinkreceivr.dll"
           New-Item -ItemType Directory -Force "stage/data/obs-plugins/playlinkreceivr" | Out-Null
+          Copy-Item -Recurse -Force "data/*" "stage/data/obs-plugins/playlinkreceivr/"
           Copy-Item build_config/config.dat "stage/data/obs-plugins/playlinkreceivr/config.dat"
           Get-ChildItem -Recurse stage | Select-Object -ExpandProperty FullName
 
