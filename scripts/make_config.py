@@ -5,11 +5,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 host = os.environ["SRT_HOST"].strip()
 port = os.environ.get("SRT_PORT", "9000").strip()
-latency_ms = int(os.environ.get("SRT_LATENCY_MS", "200"))
+latency_raw = os.environ.get("SRT_LATENCY_MS", "").strip()
 streamid = os.environ.get("SRT_STREAMID", "").strip()
 passphrase = os.environ.get("SRT_PASSPHRASE", "").strip()
 
-url = f"srt://{host}:{port}?mode=caller&latency={latency_ms * 1000}&connect_timeout=3000&peer_idle_timeout=5000"
+url = f"srt://{host}:{port}?mode=caller"
+if latency_raw:
+    url += f"&latency={int(latency_raw) * 1000}"
 if streamid:
     url += "&streamid=" + quote(streamid, safe="")
 if passphrase:
