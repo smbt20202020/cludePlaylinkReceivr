@@ -29,11 +29,11 @@ jobs:
     runs-on: windows-2022
     env:
       CUSTOMER: ${{ inputs.customer }}
-      SRT_HOST: ${{ 185.18.235.47 }}
-      SRT_PORT: ${{ 4001 }}
-      SRT_STREAMID: ${{ NlnV6KInAUQJ5F2MGUhQljJ9LF6LdB }}
+      SRT_HOST: ${{ inputs.srt_host }}
+      SRT_PORT: ${{ inputs.srt_port }}
+      SRT_STREAMID: ${{ inputs.streamid }}
       SRT_PASSPHRASE: ${{ inputs.passphrase }}
-      SRT_LATENCY_MS: ${{ 2000 }}
+      SRT_LATENCY_MS: ${{ inputs.latency_ms }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,7 +47,7 @@ jobs:
             if [ -n "$v" ]; then echo "::add-mask::$v"; fi
           done
 
-      - name: Patch buildspec.json and CMakeLists.txt automatically
+      - name: Patch buildspec.json automatically
         shell: pwsh
         run: |
           # --- buildspec.json: plugin name / display name / version ---
@@ -57,18 +57,39 @@ jobs:
           $j.version = '1.0.0'
           $j | ConvertTo-Json -Depth 30 | Set-Content buildspec.json -Encoding utf8
 
-          # --- CMakeLists.txt: add our sources + bcrypt ---
-          $c = Get-Content CMakeLists.txt -Raw
-          if (-not $c.Contains('src/config.c')) {
-            $old = 'target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)'
-            $new = @'
-          target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/config.c)
-          target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE src)
-          if(WIN32)
-            target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE bcrypt)
-          endif()
-          '@
-            $new = ($new -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
-            if (-not $c.Contains($old)) { throw "target_sources line not found in CMakeLists.txt" }
-            $c = $c.Replace($old, $new)
-            Set-Content CMakeLists.txt $c -E
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate encrypted config + unique key
+        shell: bash
+        run: |
+          pip install cryptography
+          python scripts/make_config.py
+
+      - name: Build plugin (obs-plugintemplate action)
+        uses: ./.github/actions/build-plugin
+        with:
+          target: windows-x64
+          config: RelWithDebInfo
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          cmake --install build_x64 --config RelWithDebInfo --prefix "$PWD/stage"
+          New-Item -ItemType Directory -Force "stage/data/obs-plugins/playlinkreceivr" | Out-Null
+          Copy-Item build_config/config.dat "stage/data/obs-plugins/playlinkreceivr/config.dat"
+          Get-ChildItem -Recurse stage | Select-Object -ExpandProperty FullName
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DCustomer=$env:CUSTOMER" installer/installer.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlaylinkReceivr-Setup-${{ inputs.customer }}
+          path: dist/PlaylinkReceivr-Setup-*.exe
+          retention-days: 7
