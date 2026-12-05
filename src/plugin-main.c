@@ -3,7 +3,7 @@
 #include <util/threading.h>
 #include <string.h>
 #include <errno.h>
-#include "config.h"
+#include "config_impl.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
