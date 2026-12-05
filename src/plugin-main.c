@@ -218,7 +218,7 @@ static obs_properties_t *plr_properties(void *data)
 static struct obs_source_info plr_info = {
 	.id = "playlinkreceivr_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_COMPOSITE | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_COMPOSITE | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.icon_type = OBS_ICON_TYPE_MEDIA,
 	.get_name = plr_get_name,
 	.create = plr_create,
