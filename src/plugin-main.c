@@ -1,15 +1,23 @@
 #include <obs-module.h>
 #include <plugin-support.h>
 #include <util/threading.h>
+#include <util/base.h>
+#include <graphics/vec4.h>
 #include <string.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <util/base.h>
 #include "config_impl.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
+
+/* ---- tuning (seconds) ---- */
+#define TICK_MS 500
+#define DT (TICK_MS / 1000.0)
+#define RETRY_DELAY 2.0   /* wait before reconnecting after a failure/end   */
+#define STALL_TIMEOUT 6.0 /* connected but no new frames (sender stopped)   */
+#define OPEN_TIMEOUT 12.0 /* connection attempt hanging                     */
 
 /* ---- keep the server address out of OBS logs (FFmpeg prints it) ---- */
 static log_handler_t g_old_handler;
@@ -54,13 +62,7 @@ static void plr_log_handler(int level, const char *fmt, va_list args, void *para
 		plr_call_old(level, "%s", buf);
 }
 
-/* ---- tuning (seconds) ---- */
-#define TICK_MS 500
-#define DT (TICK_MS / 1000.0)
-#define RETRY_DELAY 2.0   /* wait before reconnecting after a failure/end   */
-#define STALL_TIMEOUT 6.0 /* connected but no new frames (sender stopped)   */
-#define OPEN_TIMEOUT 12.0 /* connection attempt hanging                     */
-
+/* ---- source ---- */
 struct plr {
 	obs_source_t *self;
 	obs_source_t *media; /* private inner source, replaced on every reconnect */
@@ -69,12 +71,44 @@ struct plr {
 	os_event_t *stop;
 	volatile bool force;
 	bool thread_started;
+
+	/* last good picture, shown while the sender is offline */
+	gs_texrender_t *tr;
+	uint32_t tw, th;
+	bool have;
 };
 
 static const char *plr_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
 	return obs_module_text("PlaylinkReceivr");
+}
+
+/* Audio of the inner receiver is forwarded to this source. */
+static void plr_audio_cb(void *param, obs_source_t *src, const struct audio_data *ad, bool muted)
+{
+	UNUSED_PARAMETER(src);
+	struct plr *s = param;
+	if (muted || !ad || !ad->frames)
+		return;
+
+	audio_t *oa = obs_get_audio();
+	if (!oa)
+		return;
+	size_t ch = audio_output_get_channels(oa);
+	if (ch < 1 || ch > MAX_AV_PLANES)
+		return;
+
+	struct obs_source_audio out;
+	memset(&out, 0, sizeof(out));
+	for (size_t i = 0; i < ch; i++)
+		out.data[i] = ad->data[i];
+	out.frames = ad->frames;
+	out.speakers = (enum speaker_layout)ch;
+	out.format = AUDIO_FORMAT_FLOAT_PLANAR;
+	out.samples_per_sec = audio_output_get_sample_rate(oa);
+	out.timestamp = ad->timestamp;
+	obs_source_output_audio(s->self, &out);
 }
 
 /* Builds a fresh inner receiver. The URL is decrypted only for this call. */
@@ -106,7 +140,7 @@ static obs_source_t *plr_make_media(struct plr *s)
 	obs_data_set_bool(d, "hw_decode", true);
 	obs_data_set_bool(d, "close_when_inactive", false);
 	obs_data_set_bool(d, "restart_on_activate", false);
-	obs_data_set_bool(d, "clear_on_media_end", true);
+	obs_data_set_bool(d, "clear_on_media_end", false);
 	obs_data_set_bool(d, "looping", false);
 
 	obs_source_t *m = obs_source_create_private("ffmpeg_source", "plr_inner", d);
@@ -117,6 +151,10 @@ static obs_source_t *plr_make_media(struct plr *s)
 		return NULL;
 	}
 	obs_log(LOG_INFO, "receiver created");
+
+	/* its audio is forwarded by plr_audio_cb, so keep it out of the mixer itself */
+	obs_source_set_audio_mixers(m, 0);
+	obs_source_add_audio_capture_callback(m, plr_audio_cb, s);
 
 	obs_source_add_active_child(s->self, m);
 	/* keep receiving even when the source is not currently visible */
@@ -129,6 +167,7 @@ static void plr_drop_media(struct plr *s, obs_source_t *m)
 {
 	if (!m)
 		return;
+	obs_source_remove_audio_capture_callback(m, plr_audio_cb, s);
 	obs_source_dec_active(m);
 	obs_source_dec_showing(m);
 	obs_source_remove_active_child(s->self, m);
@@ -172,7 +211,9 @@ static void *plr_watchdog(void *param)
 		} else {
 			int st_now = (int)obs_source_media_get_state(m);
 			if (st_now != last_state) {
-				obs_log(LOG_INFO, "state changed: %d (0=none 1=playing 2=opening 3=buffering 4=paused 5=stopped 6=ended 7=error)", st_now);
+				obs_log(LOG_INFO,
+					"state changed: %d (0=none 1=playing 2=opening 3=buffering 4=paused 5=stopped 6=ended 7=error)",
+					st_now);
 				last_state = st_now;
 			}
 			switch ((enum obs_media_state)st_now) {
@@ -243,6 +284,12 @@ static void plr_destroy(void *data)
 		pthread_join(s->thread, NULL);
 	}
 	plr_drop_media(s, s->media);
+
+	obs_enter_graphics();
+	if (s->tr)
+		gs_texrender_destroy(s->tr);
+	obs_leave_graphics();
+
 	os_event_destroy(s->stop);
 	pthread_mutex_destroy(&s->lock);
 	bfree(s);
@@ -256,7 +303,7 @@ static uint32_t plr_w(void *data)
 	if (s->media)
 		v = obs_source_get_width(s->media);
 	pthread_mutex_unlock(&s->lock);
-	return v;
+	return v ? v : s->tw;
 }
 
 static uint32_t plr_h(void *data)
@@ -267,17 +314,53 @@ static uint32_t plr_h(void *data)
 	if (s->media)
 		v = obs_source_get_height(s->media);
 	pthread_mutex_unlock(&s->lock);
-	return v;
+	return v ? v : s->th;
 }
 
+/* While live: copy the picture into our own texture. Offline: keep showing the last one. */
 static void plr_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct plr *s = data;
+
 	pthread_mutex_lock(&s->lock);
-	if (s->media)
-		obs_source_video_render(s->media);
+	obs_source_t *m = s->media;
+	if (m && obs_source_media_get_state(m) == OBS_MEDIA_STATE_PLAYING) {
+		uint32_t w = obs_source_get_width(m);
+		uint32_t h = obs_source_get_height(m);
+		if (w > 0 && h > 0) {
+			if (!s->tr)
+				s->tr = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
+			gs_texrender_reset(s->tr);
+			if (gs_texrender_begin(s->tr, w, h)) {
+				struct vec4 clear;
+				vec4_zero(&clear);
+				gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+				gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+				gs_blend_state_push();
+				gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+				obs_source_video_render(m);
+				gs_blend_state_pop();
+				gs_texrender_end(s->tr);
+				s->tw = w;
+				s->th = h;
+				s->have = true;
+			}
+		}
+	}
 	pthread_mutex_unlock(&s->lock);
+
+	if (!s->have || !s->tr)
+		return;
+	gs_texture_t *tex = gs_texrender_get_texture(s->tr);
+	if (!tex)
+		return;
+
+	gs_effect_t *eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(eff, "image");
+	gs_effect_set_texture(image, tex);
+	while (gs_effect_loop(eff, "Draw"))
+		gs_draw_sprite(tex, 0, s->tw, s->th);
 }
 
 static bool plr_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
@@ -296,54 +379,10 @@ static obs_properties_t *plr_properties(void *data)
 	return p;
 }
 
-/* Composite sources must tell OBS which children are active and mix their audio. */
-static void plr_enum_active(void *data, obs_source_enum_proc_t cb, void *param)
-{
-	struct plr *s = data;
-	pthread_mutex_lock(&s->lock);
-	obs_source_t *m = s->media;
-	if (m)
-		cb(s->self, m, param);
-	pthread_mutex_unlock(&s->lock);
-}
-
-static bool plr_audio_render(void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
-			     uint32_t mixers, size_t channels, size_t sample_rate)
-{
-	UNUSED_PARAMETER(sample_rate);
-	struct plr *s = data;
-	bool ok = false;
-
-	pthread_mutex_lock(&s->lock);
-	obs_source_t *m = s->media;
-	if (m && !obs_source_audio_pending(m)) {
-		uint64_t ts = obs_source_get_audio_timestamp(m);
-		if (ts) {
-			struct obs_source_audio_mix child;
-			memset(&child, 0, sizeof(child));
-			obs_source_get_audio_mix(m, &child);
-			for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
-				if (!(mixers & ((uint32_t)1 << mix)))
-					continue;
-				for (size_t ch = 0; ch < channels; ch++) {
-					if (!audio_output->output[mix].data[ch] || !child.output[mix].data[ch])
-						continue;
-					memcpy(audio_output->output[mix].data[ch], child.output[mix].data[ch],
-					       AUDIO_OUTPUT_FRAMES * sizeof(float));
-				}
-			}
-			*ts_out = ts;
-			ok = true;
-		}
-	}
-	pthread_mutex_unlock(&s->lock);
-	return ok;
-}
-
 static struct obs_source_info plr_info = {
 	.id = "playlinkreceivr_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_COMPOSITE | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.icon_type = OBS_ICON_TYPE_MEDIA,
 	.get_name = plr_get_name,
 	.create = plr_create,
@@ -351,8 +390,6 @@ static struct obs_source_info plr_info = {
 	.get_width = plr_w,
 	.get_height = plr_h,
 	.video_render = plr_render,
-	.audio_render = plr_audio_render,
-	.enum_active_sources = plr_enum_active,
 	.get_properties = plr_properties,
 };
 
@@ -366,6 +403,7 @@ bool obs_module_load(void)
 #endif
 	base_get_log_handler(&g_old_handler, &g_old_param);
 	base_set_log_handler(plr_log_handler, NULL);
+
 	obs_register_source(&plr_info);
 	obs_log(LOG_INFO, "PlaylinkReceivr loaded (version %s)", PLUGIN_VERSION);
 	return true;
