@@ -74,6 +74,8 @@ struct plr {
 	os_event_t *done;
 	volatile bool force;
 	volatile bool dying;
+	volatile bool vis_active;    /* visible in program output */
+	volatile bool vis_showing;   /* visible in preview/UI     */
 	volatile bool live;          /* set by the watchdog: receiver is playing  */
 	volatile uint32_t cw, ch;    /* last known picture size (lock-free reads) */
 	volatile long apkts; /* audio packets seen: proof that data is flowing */
@@ -216,6 +218,7 @@ static void *plr_watchdog(void *param)
 	bool have_base = false, armed = false;
 	double stall = 0, opening = 0, down = 0, good = 0;
 	double retry = RETRY_MIN, stall_to = STALL_BASE;
+	int stall_restarts = 0;
 	int last_state = -1;
 	const char *reason = "";
 
@@ -276,15 +279,21 @@ static void *plr_watchdog(void *param)
 					if (good >= 5.0) { /* stable: reset backoff */
 						retry = RETRY_MIN;
 						stall_to = STALL_BASE;
+						stall_restarts = 0;
 					}
 				} else {
 					good = 0;
-					/* only declare "no data" if data was flowing before */
-					if (armed) {
+					/* While the source is hidden nobody draws the picture, so the frame
+					 * clock stands still. Never treat that as "sender stopped". */
+					bool visible = s->vis_active || s->vis_showing;
+					if (!visible || stall_restarts >= 3) {
+						stall = 0;
+					} else if (armed) {
 						stall += DT;
 						if (stall >= stall_to) {
 							bad = true;
 							reason = "no data";
+							stall_restarts++;
 							stall_to = stall_to * 2 > STALL_MAX ? STALL_MAX : stall_to * 2;
 						}
 					}
@@ -446,6 +455,23 @@ static void plr_render(void *data, gs_effect_t *effect)
 		gs_draw_sprite(tex, 0, s->tw, s->th);
 }
 
+static void plr_activate(void *data)
+{
+	((struct plr *)data)->vis_active = true;
+}
+static void plr_deactivate(void *data)
+{
+	((struct plr *)data)->vis_active = false;
+}
+static void plr_show(void *data)
+{
+	((struct plr *)data)->vis_showing = true;
+}
+static void plr_hide(void *data)
+{
+	((struct plr *)data)->vis_showing = false;
+}
+
 static bool plr_reconnect_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
 {
 	UNUSED_PARAMETER(props);
@@ -473,6 +499,10 @@ static struct obs_source_info plr_info = {
 	.get_width = plr_w,
 	.get_height = plr_h,
 	.video_render = plr_render,
+	.activate = plr_activate,
+	.deactivate = plr_deactivate,
+	.show = plr_show,
+	.hide = plr_hide,
 	.get_properties = plr_properties,
 };
 
