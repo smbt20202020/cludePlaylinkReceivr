@@ -15,8 +15,10 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 /* ---- tuning (seconds) ---- */
 #define TICK_MS 500
 #define DT (TICK_MS / 1000.0)
-#define RETRY_DELAY 2.0   /* wait before reconnecting after a failure/end   */
-#define STALL_TIMEOUT 6.0 /* connected but no new frames (sender stopped)   */
+#define RETRY_MIN 2.0     /* first wait before reconnecting after a failure */
+#define RETRY_MAX 10.0    /* backoff cap while the server/sender is down    */
+#define STALL_BASE 8.0    /* connected but no new data (sender stopped)     */
+#define STALL_MAX 60.0
 #define OPEN_TIMEOUT 12.0 /* connection attempt hanging                     */
 
 /* ---- keep the server address out of OBS logs (FFmpeg prints it) ---- */
@@ -69,7 +71,10 @@ struct plr {
 	pthread_mutex_t lock;
 	pthread_t thread;
 	os_event_t *stop;
+	os_event_t *done;
 	volatile bool force;
+	volatile bool dying;
+	volatile long apkts; /* audio packets seen: proof that data is flowing */
 	bool thread_started;
 
 	/* last good picture, shown while the sender is offline */
@@ -89,6 +94,9 @@ static void plr_audio_cb(void *param, obs_source_t *src, const struct audio_data
 {
 	UNUSED_PARAMETER(src);
 	struct plr *s = param;
+	if (os_atomic_load_bool(&s->dying))
+		return;
+	os_atomic_inc_long(&s->apkts);
 	if (muted || !ad || !ad->frames)
 		return;
 
@@ -137,7 +145,7 @@ static obs_source_t *plr_make_media(struct plr *s)
 	obs_data_set_string(d, "input", url);
 	obs_data_set_string(d, "input_format", "");
 	obs_data_set_int(d, "buffering_mb", 2);
-	obs_data_set_bool(d, "hw_decode", true);
+	obs_data_set_bool(d, "hw_decode", false); /* software decode: no GPU-context churn on reconnect */
 	obs_data_set_bool(d, "close_when_inactive", false);
 	obs_data_set_bool(d, "restart_on_activate", false);
 	obs_data_set_bool(d, "clear_on_media_end", false);
@@ -156,7 +164,6 @@ static obs_source_t *plr_make_media(struct plr *s)
 	obs_source_set_audio_mixers(m, 0);
 	obs_source_add_audio_capture_callback(m, plr_audio_cb, s);
 
-	obs_source_add_active_child(s->self, m);
 	/* keep receiving even when the source is not currently visible */
 	obs_source_inc_showing(m);
 	obs_source_inc_active(m);
@@ -170,19 +177,31 @@ static void plr_drop_media(struct plr *s, obs_source_t *m)
 	obs_source_remove_audio_capture_callback(m, plr_audio_cb, s);
 	obs_source_dec_active(m);
 	obs_source_dec_showing(m);
-	obs_source_remove_active_child(s->self, m);
 	obs_source_release(m);
 }
 
 /* Create the new receiver first, swap under lock, free the old one outside it. */
 static void plr_replace(struct plr *s)
 {
-	obs_source_t *n = plr_make_media(s);
+	obs_source_t *n = os_atomic_load_bool(&s->dying) ? NULL : plr_make_media(s);
+
 	pthread_mutex_lock(&s->lock);
+	bool dying = os_atomic_load_bool(&s->dying);
 	obs_source_t *old = s->media;
-	s->media = n;
+	s->media = dying ? NULL : n;
 	pthread_mutex_unlock(&s->lock);
+
 	plr_drop_media(s, old);
+	if (dying)
+		plr_drop_media(s, n);
+}
+
+static void plr_free(struct plr *s)
+{
+	os_event_destroy(s->stop);
+	os_event_destroy(s->done);
+	pthread_mutex_destroy(&s->lock);
+	bfree(s);
 }
 
 /* Watchdog: guarantees automatic (re)connection with no user action. */
@@ -190,13 +209,20 @@ static void *plr_watchdog(void *param)
 {
 	struct plr *s = param;
 	int64_t last_time = -1;
-	double stall = 0, opening = 0, down = 0;
+	long last_ap = -1;
+	uint64_t last_ts = 0;
+	bool have_base = false, armed = false;
+	double stall = 0, opening = 0, down = 0, good = 0;
+	double retry = RETRY_MIN, stall_to = STALL_BASE;
 	int last_state = -1;
 	const char *reason = "";
 
 	while (os_event_timedwait(s->stop, TICK_MS) == ETIMEDOUT) {
 		bool bad = false;
-		obs_source_t *m = s->media; /* only this thread modifies it */
+
+		pthread_mutex_lock(&s->lock);
+		obs_source_t *m = s->media ? obs_source_get_ref(s->media) : NULL;
+		pthread_mutex_unlock(&s->lock);
 
 		if (os_atomic_load_bool(&s->force)) {
 			os_atomic_set_bool(&s->force, false);
@@ -204,9 +230,10 @@ static void *plr_watchdog(void *param)
 			reason = "manual";
 		} else if (!m) {
 			down += DT;
-			if (down >= RETRY_DELAY) {
+			if (down >= retry) {
 				bad = true;
 				reason = "no receiver";
+				retry = retry * 1.5 > RETRY_MAX ? RETRY_MAX : retry * 1.5;
 			}
 		} else {
 			int st_now = (int)obs_source_media_get_state(m);
@@ -220,21 +247,48 @@ static void *plr_watchdog(void *param)
 			case OBS_MEDIA_STATE_PLAYING:
 			case OBS_MEDIA_STATE_BUFFERING: {
 				int64_t t = obs_source_media_get_time(m);
+				long ap = os_atomic_load_long(&s->apkts);
+				uint64_t ts = 0;
+				struct obs_source_frame *f = obs_source_get_frame(m);
+				if (f) {
+					ts = f->timestamp;
+					obs_source_release_frame(m, f);
+				}
 				opening = 0;
 				down = 0;
-				if (t != last_time) {
+				if (!have_base) { /* first sample: only a baseline */
 					last_time = t;
+					last_ap = ap;
+					last_ts = ts;
+					have_base = true;
 					stall = 0;
+				} else if (t != last_time || ap != last_ap || ts != last_ts) {
+					last_time = t;
+					last_ap = ap;
+					last_ts = ts;
+					armed = true; /* we have seen data really flow */
+					stall = 0;
+					good += DT;
+					if (good >= 5.0) { /* stable: reset backoff */
+						retry = RETRY_MIN;
+						stall_to = STALL_BASE;
+					}
 				} else {
-					stall += DT;
-					if (stall >= STALL_TIMEOUT) {
-						bad = true; /* link alive but no data */
-						reason = "no data";
+					good = 0;
+					/* only declare "no data" if data was flowing before */
+					if (armed) {
+						stall += DT;
+						if (stall >= stall_to) {
+							bad = true;
+							reason = "no data";
+							stall_to = stall_to * 2 > STALL_MAX ? STALL_MAX : stall_to * 2;
+						}
 					}
 				}
 				break;
 			}
 			case OBS_MEDIA_STATE_OPENING:
+				good = 0;
 				opening += DT;
 				if (opening >= OPEN_TIMEOUT) {
 					bad = true;
@@ -242,23 +296,35 @@ static void *plr_watchdog(void *param)
 				}
 				break;
 			default: /* none / stopped / ended / error / paused */
+				good = 0;
 				down += DT;
-				if (down >= RETRY_DELAY) {
+				if (down >= retry) {
 					bad = true;
 					reason = "disconnected";
+					retry = retry * 1.5 > RETRY_MAX ? RETRY_MAX : retry * 1.5;
 				}
 				break;
 			}
 		}
+		if (m)
+			obs_source_release(m);
 
 		if (bad) {
 			obs_log(LOG_INFO, "reconnecting (%s)", reason);
 			last_state = -1;
 			plr_replace(s);
 			last_time = -1;
+			last_ap = -1;
+			last_ts = 0;
+			have_base = false;
+			armed = false;
 			stall = opening = down = 0;
 		}
 	}
+
+	/* wait until the source's destroy has finished touching s, then free it */
+	os_event_wait(s->done);
+	plr_free(s);
 	return NULL;
 }
 
@@ -269,6 +335,7 @@ static void *plr_create(obs_data_t *settings, obs_source_t *source)
 	s->self = source;
 	pthread_mutex_init(&s->lock, NULL);
 	os_event_init(&s->stop, OS_EVENT_TYPE_MANUAL);
+	os_event_init(&s->done, OS_EVENT_TYPE_MANUAL);
 
 	s->media = plr_make_media(s);
 	if (pthread_create(&s->thread, NULL, plr_watchdog, s) == 0)
@@ -276,23 +343,31 @@ static void *plr_create(obs_data_t *settings, obs_source_t *source)
 	return s;
 }
 
+/* Never waits for the watchdog: destroy may run on the graphics thread. */
 static void plr_destroy(void *data)
 {
 	struct plr *s = data;
-	if (s->thread_started) {
-		os_event_signal(s->stop);
-		pthread_join(s->thread, NULL);
-	}
-	plr_drop_media(s, s->media);
+	os_atomic_set_bool(&s->dying, true);
+	os_event_signal(s->stop);
+
+	pthread_mutex_lock(&s->lock);
+	obs_source_t *m = s->media;
+	s->media = NULL;
+	pthread_mutex_unlock(&s->lock);
+	plr_drop_media(s, m);
 
 	obs_enter_graphics();
 	if (s->tr)
 		gs_texrender_destroy(s->tr);
+	s->tr = NULL;
 	obs_leave_graphics();
 
-	os_event_destroy(s->stop);
-	pthread_mutex_destroy(&s->lock);
-	bfree(s);
+	if (s->thread_started) {
+		pthread_detach(s->thread);
+		os_event_signal(s->done); /* watchdog frees s */
+	} else {
+		plr_free(s);
+	}
 }
 
 static uint32_t plr_w(void *data)
