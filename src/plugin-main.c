@@ -214,7 +214,6 @@ static void *plr_watchdog(void *param)
 	struct plr *s = param;
 	int64_t last_time = -1;
 	long last_ap = -1;
-	uint64_t last_ts = 0;
 	bool have_base = false, armed = false;
 	double stall = 0, opening = 0, down = 0, good = 0;
 	double retry = RETRY_MIN, stall_to = STALL_BASE;
@@ -255,24 +254,16 @@ static void *plr_watchdog(void *param)
 			case OBS_MEDIA_STATE_BUFFERING: {
 				int64_t t = obs_source_media_get_time(m);
 				long ap = os_atomic_load_long(&s->apkts);
-				uint64_t ts = 0;
-				struct obs_source_frame *f = obs_source_get_frame(m);
-				if (f) {
-					ts = f->timestamp;
-					obs_source_release_frame(m, f);
-				}
 				opening = 0;
 				down = 0;
 				if (!have_base) { /* first sample: only a baseline */
 					last_time = t;
 					last_ap = ap;
-					last_ts = ts;
 					have_base = true;
 					stall = 0;
-				} else if (t != last_time || ap != last_ap || ts != last_ts) {
+				} else if (t != last_time || ap != last_ap) {
 					last_time = t;
 					last_ap = ap;
-					last_ts = ts;
 					armed = true; /* we have seen data really flow */
 					stall = 0;
 					good += DT;
@@ -335,7 +326,6 @@ static void *plr_watchdog(void *param)
 			plr_replace(s);
 			last_time = -1;
 			last_ap = -1;
-			last_ts = 0;
 			have_base = false;
 			armed = false;
 			stall = opening = down = 0;
