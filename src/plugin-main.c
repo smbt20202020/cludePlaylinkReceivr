@@ -74,6 +74,8 @@ struct plr {
 	os_event_t *done;
 	volatile bool force;
 	volatile bool dying;
+	volatile bool live;          /* set by the watchdog: receiver is playing  */
+	volatile uint32_t cw, ch;    /* last known picture size (lock-free reads) */
 	volatile long apkts; /* audio packets seen: proof that data is flowing */
 	bool thread_started;
 
@@ -97,7 +99,7 @@ static void plr_audio_cb(void *param, obs_source_t *src, const struct audio_data
 	if (os_atomic_load_bool(&s->dying))
 		return;
 	os_atomic_inc_long(&s->apkts);
-	if (muted || !ad || !ad->frames)
+	if (muted || !ad || !ad->frames || !obs_source_active(s->self))
 		return;
 
 	audio_t *oa = obs_get_audio();
@@ -229,6 +231,7 @@ static void *plr_watchdog(void *param)
 			bad = true;
 			reason = "manual";
 		} else if (!m) {
+			os_atomic_set_bool(&s->live, false);
 			down += DT;
 			if (down >= retry) {
 				bad = true;
@@ -237,6 +240,7 @@ static void *plr_watchdog(void *param)
 			}
 		} else {
 			int st_now = (int)obs_source_media_get_state(m);
+			os_atomic_set_bool(&s->live, st_now == OBS_MEDIA_STATE_PLAYING);
 			if (st_now != last_state) {
 				obs_log(LOG_INFO,
 					"state changed: %d (0=none 1=playing 2=opening 3=buffering 4=paused 5=stopped 6=ended 7=error)",
@@ -306,10 +310,17 @@ static void *plr_watchdog(void *param)
 				break;
 			}
 		}
-		if (m)
+		if (m) {
+			uint32_t w = obs_source_get_width(m), h = obs_source_get_height(m);
+			if (w > 0 && h > 0) {
+				s->cw = w;
+				s->ch = h;
+			}
 			obs_source_release(m);
+		}
 
 		if (bad) {
+			os_atomic_set_bool(&s->live, false);
 			obs_log(LOG_INFO, "reconnecting (%s)", reason);
 			last_state = -1;
 			plr_replace(s);
@@ -373,57 +384,54 @@ static void plr_destroy(void *data)
 static uint32_t plr_w(void *data)
 {
 	struct plr *s = data;
-	uint32_t v = 0;
-	pthread_mutex_lock(&s->lock);
-	if (s->media)
-		v = obs_source_get_width(s->media);
-	pthread_mutex_unlock(&s->lock);
-	return v ? v : s->tw;
+	return s->cw;
 }
 
 static uint32_t plr_h(void *data)
 {
 	struct plr *s = data;
-	uint32_t v = 0;
-	pthread_mutex_lock(&s->lock);
-	if (s->media)
-		v = obs_source_get_height(s->media);
-	pthread_mutex_unlock(&s->lock);
-	return v ? v : s->th;
+	return s->ch;
 }
 
-/* While live: copy the picture into our own texture. Offline: keep showing the last one. */
+/* While live: copy the picture into our own texture. Offline: keep showing the last one.
+ * The lock is only held to take a reference, never while drawing. */
 static void plr_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct plr *s = data;
 
-	pthread_mutex_lock(&s->lock);
-	obs_source_t *m = s->media;
-	if (m && obs_source_media_get_state(m) == OBS_MEDIA_STATE_PLAYING) {
-		uint32_t w = obs_source_get_width(m);
-		uint32_t h = obs_source_get_height(m);
-		if (w > 0 && h > 0) {
-			if (!s->tr)
-				s->tr = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
-			gs_texrender_reset(s->tr);
-			if (gs_texrender_begin(s->tr, w, h)) {
-				struct vec4 clear;
-				vec4_zero(&clear);
-				gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-				gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
-				gs_blend_state_push();
-				gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-				obs_source_video_render(m);
-				gs_blend_state_pop();
-				gs_texrender_end(s->tr);
-				s->tw = w;
-				s->th = h;
-				s->have = true;
+	if (os_atomic_load_bool(&s->live)) {
+		pthread_mutex_lock(&s->lock);
+		obs_source_t *m = s->media ? obs_source_get_ref(s->media) : NULL;
+		pthread_mutex_unlock(&s->lock);
+
+		if (m) {
+			uint32_t w = obs_source_get_width(m);
+			uint32_t h = obs_source_get_height(m);
+			if (w > 0 && h > 0) {
+				if (!s->tr)
+					s->tr = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
+				gs_texrender_reset(s->tr);
+				if (gs_texrender_begin(s->tr, w, h)) {
+					struct vec4 clear;
+					vec4_zero(&clear);
+					gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+					gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+					gs_blend_state_push();
+					gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+					obs_source_video_render(m);
+					gs_blend_state_pop();
+					gs_texrender_end(s->tr);
+					s->tw = w;
+					s->th = h;
+					s->cw = w;
+					s->ch = h;
+					s->have = true;
+				}
 			}
+			obs_source_release(m);
 		}
 	}
-	pthread_mutex_unlock(&s->lock);
 
 	if (!s->have || !s->tr)
 		return;
