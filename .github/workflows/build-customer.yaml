@@ -34,6 +34,9 @@ jobs:
       SRT_STREAMID: ${{ inputs.streamid }}
       SRT_PASSPHRASE: ${{ inputs.passphrase }}
       SRT_LATENCY_MS: ${{ inputs.latency_ms }}
+      CERT_PFX_BASE64: ${{ secrets.CERT_PFX_BASE64 }}
+      CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+      PUBLISHER_NAME: ${{ vars.PUBLISHER_NAME }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,12 +89,23 @@ jobs:
           Copy-Item build_config/config.dat "stage/data/obs-plugins/playlinkreceivr/config.dat"
           Get-ChildItem -Recurse stage | Select-Object -ExpandProperty FullName
 
+      - name: Sign plugin DLL (if certificate configured)
+        shell: pwsh
+        run: ./scripts/sign.ps1 -Files "stage/obs-plugins/64bit/playlinkreceivr.dll"
+
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DCustomer=$env:CUSTOMER" installer/installer.iss
+          $isccArgs = @("/DCustomer=$env:CUSTOMER")
+          if ($env:PUBLISHER_NAME) { $isccArgs += "/DPublisher=$env:PUBLISHER_NAME" }
+          & $iscc @isccArgs installer/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Sign installer (if certificate configured)
+        shell: pwsh
+        run: ./scripts/sign.ps1 -Files "dist/PlaylinkReceivr-Setup-$env:CUSTOMER.exe"
 
       - uses: actions/upload-artifact@v4
         with:
